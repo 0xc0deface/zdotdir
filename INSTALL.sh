@@ -76,25 +76,29 @@ function update_from_github()
 # needs at runtime), so it doesn't fit update_from_github's single-file model.
 function install_clangd()
 {
+	# $1 = optional pinned version (e.g. "18.1.3"); empty/unset = use latest
 	local install_dir="$HOME/.local/share/clangd"
 	local releases_url="https://github.com/clangd/clangd/releases"
 
-	if [ -x "$BIN_DIR/clangd" ]; then
-		current_version=$("$BIN_DIR/clangd" --version 2>/dev/null | grep -Eo "[0-9]+\.[0-9]+\.[0-9]+" | head -n 1)
+	# Read from the link target, since a snapshot's --version names a release that has not shipped.
+	current_version=$(readlink "$BIN_DIR/clangd" | sed -nE 's|.*/clangd_([^/]+)/bin/clangd$|\1|p')
+	current_version=${current_version:-none}
+
+	local target_version
+	if [ -n "$1" ]; then
+		target_version="$1"
 	else
-		current_version="none"
+		# clangd tags have no 'v' prefix, e.g. /releases/tag/19.1.2
+		target_version=$(wget -qO- "$releases_url/latest" | grep -Eo "/tag/[0-9]+\.[0-9]+\.[0-9]+" | sed -E 's|/tag/||' | head -n 1)
 	fi
 
-	# clangd tags have no 'v' prefix, e.g. /releases/tag/19.1.2
-	local latest_version=$(wget -qO- "$releases_url/latest" | grep -Eo "/tag/[0-9]+\.[0-9]+\.[0-9]+" | sed -E 's|/tag/||' | head -n 1)
-
-	if [ -z "$latest_version" ]; then
-		echo "Failed to determine latest clangd version"
+	if [ -z "$target_version" ]; then
+		echo "Failed to determine clangd target version"
 		return 1
 	fi
 
-	if [ "$current_version" = "$latest_version" ]; then
-		echo "clangd is already up-to-date (version $current_version)"
+	if [ "$current_version" = "$target_version" ]; then
+		echo "clangd is already at version $current_version"
 		return 0
 	fi
 
@@ -103,10 +107,10 @@ function install_clangd()
 		return 1
 	fi
 
-	echo "Updating clangd: current version ($current_version), latest version ($latest_version)"
+	echo "Updating clangd: current version ($current_version), target version ($target_version)"
 
-	local zip_file="clangd-linux-${latest_version}.zip"
-	local source="$releases_url/download/${latest_version}/${zip_file}"
+	local zip_file="clangd-linux-${target_version}.zip"
+	local source="$releases_url/download/${target_version}/${zip_file}"
 	local tmp_zip=$(mktemp --suffix=.zip)
 
 	wget -qO "$tmp_zip" "$source"
@@ -116,8 +120,39 @@ function install_clangd()
 	unzip -q "$tmp_zip" -d "$install_dir"
 	rm -f "$tmp_zip"
 
-	ln -sfn "$install_dir/clangd_${latest_version}/bin/clangd" "$BIN_DIR/clangd"
-	echo "clangd updated to version $latest_version"
+	ln -sfn "$install_dir/clangd_${target_version}/bin/clangd" "$BIN_DIR/clangd"
+	echo "clangd updated to version $target_version"
+}
+
+# The PyPI clang-tidy wheel is the binary and its lib/clang/<major>/include, not the whole LLVM toolchain.
+# Linked as clang-tidy-<major> so the system clang-tidy stays the default.
+function install_clang_tidy()
+{
+	# $1 = pinned PyPI version, e.g. "19.1.0.1"
+	local target_version="$1"
+	local major="${target_version%%.*}"
+	local install_dir="$HOME/.local/share/clang-tidy"
+	local link="$BIN_DIR/clang-tidy-$major"
+
+	current_version=$(readlink "$link" | sed -nE 's|.*/clang-tidy_([^/]+)/clang_tidy/data/bin/clang-tidy$|\1|p')
+	current_version=${current_version:-none}
+
+	if [ "$current_version" = "$target_version" ]; then
+		echo "clang-tidy-$major is already at version $current_version"
+		return 0
+	fi
+
+	echo "Updating clang-tidy-$major: current version ($current_version), target version ($target_version)"
+
+	local target_dir="$install_dir/clang-tidy_${target_version}"
+	python3 -m pip install -q --no-deps --only-binary=:all: --upgrade --target "$target_dir" "clang-tidy==$target_version"
+	ln -sfn "$target_dir/clang_tidy/data/bin/clang-tidy" "$link"
+
+	local old_dir
+	for old_dir in "$install_dir/clang-tidy_$major."*; do
+		[ "$old_dir" = "$target_dir" ] || rm -rf "$old_dir"
+	done
+	echo "clang-tidy-$major updated to version $target_version"
 }
 
 # chafa's GitHub releases only carry source tarballs, so take the version from
@@ -163,7 +198,9 @@ if [ $(uname -m) == "x86_64" ]; then
 	update_from_github glow https://github.com/charmbracelet/glow/releases 'glow_\1_Linux_x86_64.tar.gz' 'glow_\1_Linux_x86_64\/glow'
 	update_from_github cheat https://github.com/cheat/cheat/releases 'cheat-linux-amd64.gz'
 	install_chafa
-	install_clangd
+	# 23.1.0 and 22.1.6 segfault building a preamble after a missing .pb.h; back to latest once 24.1 ships.
+	install_clangd snapshot_20260913
+	install_clang_tidy 19.1.0.1
 fi
 
 if [ $(uname -m) == "aarch64" ]; then
